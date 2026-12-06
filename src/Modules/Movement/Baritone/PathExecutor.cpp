@@ -4,15 +4,29 @@
 
 #include "../../../SDK/SDK.h"
 #include "../../../SDK/Client/MoveInputComponent.h"
+#include "../../../Core/Logger.h"
 
 #include <algorithm>
 #include <cmath>
 #include <numbers>
+#include <string>
 
 namespace baritone {
 namespace {
 
 using bedrock_physics::playerHalfWidth;
+
+// TEMP DIAGNOSTICS: one-line snapshot of the walker state for the log.
+[[maybe_unused]] std::string dbgSnap(const char* tag, size_t idx, const Vec3& f,
+                                     const BlockPos& fb, const BlockPos& np,
+                                     int mv, bool og, float prog) {
+    return std::string(tag) + " idx=" + std::to_string(idx) +
+        " feet=(" + std::to_string(f.x) + "," + std::to_string(f.y) + "," + std::to_string(f.z) + ")" +
+        " feetBlock=(" + std::to_string(fb.x) + "," + std::to_string(fb.y) + "," + std::to_string(fb.z) + ")" +
+        " node=(" + std::to_string(np.x) + "," + std::to_string(np.y) + "," + std::to_string(np.z) + ")" +
+        " mv=" + std::to_string(mv) + " ground=" + (og ? "1" : "0") +
+        " prog=" + std::to_string(prog);
+}
 
 struct SegmentProjection {
     float progress = 0.f;
@@ -223,7 +237,11 @@ ExecutionStatus PathExecutor::tick(SDK::Actor* player, const BlockSourceWorld& w
         return ExecutionStatus::Stuck;
     }
 
-    const Vec3 feet = state->pos;
+    // state->pos is the EYE position (feet + 1.62001). The planner already converts it
+    // (Baritone.cpp uses pos.y - 1.62), so path nodes are feet-level cells. Use the same
+    // feet-level Y here, otherwise feetBlock is one block above the node and a node is
+    // never counted as reached.
+    const Vec3 feet(state->pos.x, state->pos.y - 1.62001f, state->pos.z);
     // posPrev is already synchronized to pos by the time this callback runs,
     // so per-tick displacement is measured ourselves.
     Vec3 measuredMotion{};
@@ -319,6 +337,8 @@ ExecutionStatus PathExecutor::tick(SDK::Actor* player, const BlockSourceWorld& w
         const bool drop = path[index].movement == MovementType::Descend ||
             path[index].movement == MovementType::Fall;
         if (missed.progress > (drop ? 2.25f : 1.35f)) {
+            LOG_INFO(dbgSnap("overshot", index, feet, playerFeetBlock, path[index].pos,
+                             (int)path[index].movement, onGround, missed.progress), "Baritone");
             clearInput(player);
             lastFailureReason = "overshot movement node";
             return ExecutionStatus::OffPath;
@@ -344,12 +364,20 @@ ExecutionStatus PathExecutor::tick(SDK::Actor* player, const BlockSourceWorld& w
         lastProgressPosition = feet;
         ticksWithoutProgress = 0;
     } else if (++ticksWithoutProgress > 80) {
+        LOG_INFO(dbgSnap("stall", index, feet, playerFeetBlock, path[index].pos,
+                         (int)path[index].movement, onGround, 0.f), "Baritone");
         clearInput(player);
         lastFailureReason = "no movement progress";
         return ExecutionStatus::Stuck;
     }
 
     const auto& node = path[index];
+    {
+        static int s_dbgTick = 0;   // TEMP: log the walker state about twice a second
+        if (++s_dbgTick % 10 == 0)
+            LOG_INFO(dbgSnap("walk", index, feet, playerFeetBlock, node.pos,
+                             (int)node.movement, onGround, 0.f), "Baritone");
+    }
 
     // ---- per-movement steering -------------------------------------------
     const Vec3 target((float)node.pos.x + 0.5f, (float)node.pos.y, (float)node.pos.z + 0.5f);
